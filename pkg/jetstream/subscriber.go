@@ -19,6 +19,7 @@ var _ message.Subscriber = &Subscriber{}
 type Subscriber struct {
 	StreamDetailer
 	nc                *nats.Conn
+	sharedNatsConn    bool
 	js                jetstream.JetStream
 	logger            watermill.LoggerAdapter
 	closed            bool
@@ -42,18 +43,21 @@ func NewSubscriber(config SubscriberConfig) (*Subscriber, error) {
 	config.setDefaults()
 
 	nc := config.Conn
+	var sharedNatsConn bool
 	if nc == nil {
 		var err error
 		nc, err = nats.Connect(config.URL)
 		if err != nil {
 			return nil, fmt.Errorf("failed to connect: %w", err)
 		}
+	} else {
+		sharedNatsConn = true
 	}
 
-	return newSubscriber(nc, &config)
+	return newSubscriber(nc, &config, sharedNatsConn)
 }
 
-func newSubscriber(nc *nats.Conn, config *SubscriberConfig) (*Subscriber, error) {
+func newSubscriber(nc *nats.Conn, config *SubscriberConfig, sharedNatsConn bool) (*Subscriber, error) {
 	js, err := jetstream.New(nc)
 	if err != nil {
 		return nil, fmt.Errorf("initializing jetstream: %w", err)
@@ -62,6 +66,7 @@ func newSubscriber(nc *nats.Conn, config *SubscriberConfig) (*Subscriber, error)
 	sub := &Subscriber{
 		StreamDetailer:  config.StreamInitialisationDetails,
 		nc:              nc,
+		sharedNatsConn:  sharedNatsConn,
 		js:              js,
 		closing:         make(chan struct{}),
 		logger:          config.Logger,
@@ -126,8 +131,14 @@ func (s *Subscriber) monitor(ctx context.Context,
 	topic string,
 	output chan *message.Message,
 	cc jetstream.ConsumeContext) {
-	defer s.outputsWg.Done()
-	defer cc.Drain()
+
+	defer func() {
+		cc.Drain()
+		//This is necessary to let make sure the message handler doesn't try to push to a closed channel, particularly during tests
+		time.Sleep(100 * time.Millisecond)
+		s.outputsWg.Done()
+		close(output)
+	}()
 
 	var err error
 	keepRunning := true
@@ -153,7 +164,6 @@ func (s *Subscriber) monitor(ctx context.Context,
 			//unblock
 		}
 	}
-	close(output)
 }
 
 func (s *Subscriber) createAndConnectConsumer(
@@ -185,9 +195,10 @@ func (s *Subscriber) Close() error {
 
 	close(s.closing)
 
-	// TODO: if we support shared connections don't always close
-	if err := s.nc.Drain(); err != nil {
-		return fmt.Errorf("failed to drain connection: %w", err)
+	if !s.sharedNatsConn {
+		if err := s.nc.Drain(); err != nil {
+			return fmt.Errorf("failed to drain connection: %w", err)
+		}
 	}
 
 	if watermillSync.WaitGroupTimeout(s.outputsWg, s.closeTimeout) {

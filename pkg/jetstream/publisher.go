@@ -16,11 +16,12 @@ var _ message.Publisher = &Publisher{}
 // Publisher provides a watermill publisher interface to NATS JetStream
 type Publisher struct {
 	SubjectGetter
-	nc         *nats.Conn
-	js         jetstream.JetStream
-	m          wmnats.Marshaler
-	logger     watermill.LoggerAdapter
-	trackMsgID bool
+	nc             *nats.Conn
+	sharedNatsConn bool
+	js             jetstream.JetStream
+	m              wmnats.Marshaler
+	logger         watermill.LoggerAdapter
+	trackMsgID     bool
 }
 
 // NewPublisher creates a new watermill JetStream publisher.
@@ -30,6 +31,7 @@ func NewPublisher(config PublisherConfig) (*Publisher, error) {
 	config.setDefaults()
 
 	nc := config.Conn
+	var sharedNatsConn bool
 	if nc == nil {
 		var err error
 		nc, err = nats.Connect(config.URL)
@@ -37,11 +39,13 @@ func NewPublisher(config PublisherConfig) (*Publisher, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to connect: %w", err)
 		}
+	} else {
+		sharedNatsConn = true
 	}
-	return newPublisher(nc, &config)
+	return newPublisher(nc, &config, sharedNatsConn)
 }
 
-func newPublisher(nc *nats.Conn, config *PublisherConfig) (*Publisher, error) {
+func newPublisher(nc *nats.Conn, config *PublisherConfig, sharedNatsConn bool) (*Publisher, error) {
 	jsapi, err := jetstream.New(nc)
 
 	if err != nil {
@@ -49,12 +53,13 @@ func newPublisher(nc *nats.Conn, config *PublisherConfig) (*Publisher, error) {
 	}
 
 	return &Publisher{
-		SubjectGetter: config.GetSubject,
-		nc:            nc,
-		js:            jsapi,
-		m:             &wmnats.NATSMarshaler{},
-		logger:        config.Logger,
-		trackMsgID:    config.TrackMessageID,
+		SubjectGetter:  config.GetSubject,
+		nc:             nc,
+		sharedNatsConn: sharedNatsConn,
+		js:             jsapi,
+		m:              &wmnats.NATSMarshaler{},
+		logger:         config.Logger,
+		trackMsgID:     config.TrackMessageID,
 	}, nil
 }
 
@@ -87,7 +92,8 @@ func (p *Publisher) Publish(topic string, messages ...*message.Message) error {
 
 // Close closes the publisher and its underlying connection
 func (p *Publisher) Close() error {
-	// TODO: if we support shared connections don't always close
-	p.nc.Close()
+	if !p.sharedNatsConn {
+		p.nc.Close()
+	}
 	return nil
 }

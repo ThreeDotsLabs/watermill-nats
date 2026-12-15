@@ -24,7 +24,7 @@ func (s *Subscriber) handleMsg(ctx context.Context, msg jetstream.Msg, output ch
 		"Len":             len(msg.Data()),
 	}
 
-	s.logger.Info("got msg", messageLogFields)
+	// s.logger.Info("got msg", messageLogFields)
 
 	ctx, cancelCtx := context.WithCancel(ctx)
 	m.SetContext(ctx)
