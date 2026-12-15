@@ -58,23 +58,31 @@ func newSubscriber(nc *nats.Conn, config *SubscriberConfig) (*Subscriber, error)
 	if err != nil {
 		return nil, fmt.Errorf("initializing jetstream: %w", err)
 	}
-	return &Subscriber{
-		StreamDetailer:    config.StreamDetails,
-		nc:                nc,
-		js:                js,
-		closing:           make(chan struct{}),
-		logger:            config.Logger,
-		ackWait:           config.AckWaitTimeout,
-		outputsWg:         &sync.WaitGroup{},
-		closeTimeout:      5 * time.Second,
-		subsLock:          &sync.RWMutex{},
-		consumerBuilder:   config.ResourceInitializer,
-		configureConsumer: config.ConfigureConsumer,
-		consumeOptions:    config.ConsumeOptions,
-		ackAsync:          config.AckAsync,
-		nakDelay:          config.NakDelay,
-		unmarshaler:       config.Unmarshaler,
-	}, nil
+
+	sub := &Subscriber{
+		StreamDetailer:  config.StreamInitialisationDetails,
+		nc:              nc,
+		js:              js,
+		closing:         make(chan struct{}),
+		logger:          config.Logger,
+		ackWait:         config.AckWaitTimeout,
+		outputsWg:       &sync.WaitGroup{},
+		closeTimeout:    5 * time.Second,
+		subsLock:        &sync.RWMutex{},
+		consumerBuilder: config.ResourceInitializer,
+		consumeOptions:  config.ConsumeOptions,
+		ackAsync:        config.AckAsync,
+		nakDelay:        config.NakDelay,
+		unmarshaler:     config.Unmarshaler,
+	}
+
+	if len(sub.consumeOptions) == 0 {
+		sub.consumeOptions = append(sub.consumeOptions, jetstream.ConsumeErrHandler(func(consumeCtx jetstream.ConsumeContext, err error) {
+			sub.logger.Error("Error on consumer transport layer", err, nil)
+		}))
+	}
+
+	return sub, nil
 }
 
 // SubscribeInitialize offers a way to ensure the stream for a topic exists prior to subscribe
@@ -87,25 +95,82 @@ func (s *Subscriber) SubscribeInitialize(topic string) error {
 		if err != nil {
 			return fmt.Errorf("cannot initialize subscribe: %w", err)
 		}
+	} else {
+		s.logger.Info("Called initialise without stream details which is a null op", nil)
 	}
 	return nil
 }
 
 // Subscribe establishes a JetStream subscription to the given topic.
 func (s *Subscriber) Subscribe(ctx context.Context, topic string) (<-chan *message.Message, error) {
-	consumer, err := s.consumerBuilder(ctx, s.js, topic)
+	output := make(chan *message.Message)
 
-	cleanup := func() {
-		s.outputsWg.Done()
-	}
-
+	cc, err := s.createAndConnectConsumer(
+		ctx,
+		topic,
+		output,
+	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to initialize jetstream consumer: %w", err)
+		return nil, err
 	}
+
+	go s.monitor(ctx, topic, output, cc)
 
 	s.outputsWg.Add(1)
 
-	return consume(ctx, s.closing, consumer, s.consumeOptions, s.handleMsg, cleanup)
+	return output, nil
+}
+
+// monitor will watch for context / subscriber closure, close the output channel and apply any other necessary cleanup.
+func (s *Subscriber) monitor(ctx context.Context,
+	topic string,
+	output chan *message.Message,
+	cc jetstream.ConsumeContext) {
+	defer s.outputsWg.Done()
+	defer cc.Drain()
+
+	var err error
+	keepRunning := true
+
+	for keepRunning {
+		select {
+		case <-cc.Closed():
+			s.logger.Info("Consumer transport closed, attempting to recreate and reconnect", nil)
+			cc, err = s.createAndConnectConsumer(ctx, topic, output)
+			if err != nil {
+				s.logger.Error("Failed to recreate consumer. Forced to panic as router cannot handle this.", err, nil)
+				keepRunning = false
+				defer panic(err)
+			} else {
+				s.logger.Info("Consumer recreated and reconnected, continuing", nil)
+			}
+			//unblock
+		case <-s.closing:
+			keepRunning = false
+			//unblock
+		case <-ctx.Done():
+			keepRunning = false
+			//unblock
+		}
+	}
+	close(output)
+}
+
+func (s *Subscriber) createAndConnectConsumer(
+	ctx context.Context,
+	topic string,
+	output chan *message.Message,
+) (jetstream.ConsumeContext, error) {
+	consumer, err := s.consumerBuilder(ctx, s.js, topic)
+
+	cc, err := consumer.Consume(func(msg jetstream.Msg) {
+		s.handleMsg(ctx, msg, output)
+	}, s.consumeOptions...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to start jetstream consumer: %w", err)
+	}
+
+	return cc, nil
 }
 
 // Close closes the subscriber and signals to close any subscriptions it created along with the underlying connection.

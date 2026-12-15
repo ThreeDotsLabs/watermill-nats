@@ -24,10 +24,11 @@ type PublisherConfig struct {
 	// Logger is a watermill logger (defaults to stdout with debug / trace disabled)
 	Logger watermill.LoggerAdapter
 	// ConfigureStream is a custom function that can be used to define stream configuration from a topic.  Publisher uses it to calculate publish destination from topic.
-	// Deprecated in favour of StreamDetails
+	// Deprecated in favour of GetSubject
 	ConfigureStream StreamConfigurator
 
-	// Returns the desired nats subject from a given watermill topic
+	// Returns the desired nats subject from a given watermill topic.
+	// Defaults to using the topic as the subject which is suitable for most use cases.
 	GetSubject SubjectGetter
 
 	// TrackMessageID sets Nats-Msg-Id to the msg UUID to prevent duplication (needed for exactly once processing).
@@ -42,7 +43,9 @@ func (p *PublisherConfig) setDefaults() {
 	if p.ConfigureStream == nil && p.GetSubject == nil {
 		p.GetSubject = SimpleStreamDetails{}
 	}
-	//TODO: construct stream details from previous callback
+	if p.ConfigureStream != nil && p.GetSubject == nil {
+		p.GetSubject = WrappedStreamConfigurator{p.ConfigureStream}
+	}
 }
 
 type StreamDetailer interface {
@@ -63,17 +66,20 @@ type SubscriberConfig struct {
 	// AckWaitTimeout is how long watermill should wait for your application to finish processing a given message
 	AckWaitTimeout time.Duration
 	// ResourceInitializer is a custom function to turn a topic and consumer group into the necessary jetstream resources
+	// TODO: Given this only creates consumers this should be renamed
 	ResourceInitializer ResourceInitializer
 	// NakDelay provides a delay function that can be used to delay reprocessing and eventually terminate
 	NakDelay Delay
 	// ConfigureStream is a custom function that can be used to define stream configuration from a topic.  Publisher uses it to calculate publish destination from topic.
+	// Deprecated in favour of StreamDetails.
+	// For backwards compatibility, this will generate StreamDetails automatically if supplied
 	ConfigureStream StreamConfigurator
-	// ConfigureConsumer is a custom function that can be used to define consumer configuration from a topic.  Publisher uses it to calculate publish destination from topic.
-	ConfigureConsumer ConsumerConfigurator
 
 	// Returns the desired nats nats stream details and name
 	// Only used to initialise streams and can be nil if this is not required
-	StreamDetails StreamDetailer
+	// This can be generated from the ConfigureStream
+	// Defaults to a simple stream with the stream and subject being the topic name
+	StreamInitialisationDetails StreamDetailer
 
 	// ConsumeOptions is the option that adjusts consume behavior
 	ConsumeOptions []natsJS.PullConsumeOpt
@@ -98,12 +104,12 @@ func (s *SubscriberConfig) setDefaults() {
 		s.ResourceInitializer = EphemeralConsumer()
 	}
 
-	if s.ConfigureStream == nil && s.StreamDetails == nil {
-		s.StreamDetails = SimpleStreamDetails{}
+	if s.ConfigureStream == nil && s.StreamInitialisationDetails == nil {
+		s.StreamInitialisationDetails = SimpleStreamDetails{}
 	}
 
-	if s.ConfigureConsumer == nil {
-		s.ConfigureConsumer = defaultConsumerConfigurator
+	if s.ConfigureStream != nil && s.StreamInitialisationDetails == nil {
+		s.StreamInitialisationDetails = WrappedStreamConfigurator{s.ConfigureStream}
 	}
 
 	if s.Unmarshaler == nil {

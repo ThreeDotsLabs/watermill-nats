@@ -46,3 +46,19 @@ func (f FixedStreamDetails) streamConfig(_ string) jetstream.StreamConfig {
 func (f FixedStreamDetails) streamName(_ string) string {
 	return f.StreamName
 }
+
+type WrappedStreamConfigurator struct {
+	StreamConfigurator
+}
+
+func (w WrappedStreamConfigurator) subject(topic string) string {
+	return w.StreamConfigurator(topic).Subjects[0]
+}
+
+func (w WrappedStreamConfigurator) streamConfig(topic string) jetstream.StreamConfig {
+	return w.StreamConfigurator(topic)
+}
+
+func (w WrappedStreamConfigurator) streamName(topic string) string {
+	return w.StreamConfigurator(topic).Name
+}
