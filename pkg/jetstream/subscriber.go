@@ -2,6 +2,7 @@ package jetstream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -81,9 +82,16 @@ func newSubscriber(nc *nats.Conn, config *SubscriberConfig, sharedNatsConn bool)
 		unmarshaler:     config.Unmarshaler,
 	}
 
+	//I'm not sure how to handle this better - something complicated with reflect possibly.
+	//This is required to make sure the consume errors are logged and the consumer stops if it errors.
+	//The stop logic can be replaced with a feature upstream when https://github.com/nats-io/nats.go/commit/8779dd6f53f77a585d624397241120baffcdf8b6 is merged.
 	if len(sub.consumeOptions) == 0 {
 		sub.consumeOptions = append(sub.consumeOptions, jetstream.ConsumeErrHandler(func(consumeCtx jetstream.ConsumeContext, err error) {
 			sub.logger.Error("Error on consumer transport layer", err, nil)
+			if errors.Is(err, jetstream.ErrConsumerNotFound) || errors.Is(err, jetstream.ErrStreamNotFound) {
+				//This will get picked up by the monitor loop
+				consumeCtx.Stop()
+			}
 		}))
 	}
 
